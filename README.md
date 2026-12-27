@@ -36,11 +36,15 @@ local tridiagonal-in-`m` operator plus a nearest-neighbour gather for `Phi`.
 src/tdgw.cu                     GPU solver (kernels + integrator + diagnostics + selftest)
 reference/tdgw_reference.py     trusted CPU oracle (NumPy/SciPy, small lattices)
 reference/ground_state.py       self-consistent GA ground state (compressed Mott + seed)
+reference/triangular_protocol.py  the eight quenches of PRA 90, 053607: parameters, initial state, runs
 reference/fieldio.py            shared binary field format (Python <-> CUDA --load/--dump)
 tests/host_split_step_check.cpp host-only conservation/order check (g++, no CUDA)
 tests/stiff_regime_check.cpp    host-only split-step vs RK4 in the stiff U/J regime (g++)
 tests/split_step_prototype.cpp  host-only split-step numerics (predictor-corrector)
+tests/gpu_vs_reference.py       tdgw vs the Python oracle, square and triangular (needs the GPU)
+tests/test_tof_triangular.py    triangular order measures on fields with known answers
 analysis/tof.py                 time-of-flight image generator (numpy.fft, post-processing)
+analysis/triangular_sweep.py    order vs anisotropy from a triangular_protocol.py run
 analysis/make_gif.py            assemble a TOF-vs-time GIF from --dump-every frames
 analysis/plot_diag.py           plot N0/N(t), K(t), R(t) from a captured tdgw run log
 CMakeLists.txt                  modern CMake; defaults to sm_75, older GPUs override it
@@ -126,9 +130,14 @@ overnight.
    exact free tight-binding `expm(-i H_sp t) psi0`. *Checked:* ~5e-7 relative.
 3. **Host vs device** — `--selftest` runs both integrators on CPU and GPU and diffs them
    (isolates parallelisation bugs). *Checked* on RTX 2060 / CUDA 13.3: RK4 max|Δf| ≈ 8e-8;
-   split-step ≈ 2e-5; the two agree to ≈ 2e-5 in the non-stiff limit.
+   split-step ≈ 2e-5; the two agree to ≈ 2e-5 in the non-stiff limit. Runs on the square
+   lattice and on a triangular one with three different hoppings.
 4. **Reference vs SciPy** — the Python file integrates the same RHS with adaptive
-   RK45 at tight tolerance; diff the CUDA output against it on a small lattice.
+   RK45 at tight tolerance; diff the CUDA output against it on a small lattice:
+   `python tests/gpu_vs_reference.py build/tdgw`. *Checked* on GTX 1050 Ti / CUDA 12.9,
+   both lattices, 8×8, t = 1/J: RK4 max|Δf| ≈ 4e-6 (U/J = −0.5, −2.2), split-step
+   ≈ 2–4e-4 (also at U/J = −8.2). The split-step difference is single-precision rounding
+   that builds up per step, so a smaller `dt` makes it larger, not smaller.
 5. **Physics acceptance** — see below.
 
 ## Reproduction target (square lattice, Rapp 2013)
@@ -176,6 +185,40 @@ time-lapse with `analysis/make_gif.py` and the diagnostics plot with `analysis/p
 Caveat: this is the pure Gutzwiller mean-field result — no quantum/thermal fluctuations — so
 it **over-orders** vs experiment (sharper peaks, higher N0/N). Beyond-GA (e.g. truncated
 Wigner) would broaden it; out of scope here.
+
+### Triangular lattice (PRA 90, 053607)
+
+Cases (a)–(h) at the paper's parameters, L=160, D=7, dt=0.005/J1, to 200 ms, one run each
+without noise (GTX 1050 Ti). Averages over 100–200 ms. *Sharpness* is the coherent weight
+within 0.05 k_L of ±Q relative to a structureless b(k); *offset* is the distance of the
+strongest peak from the nearest ±Q, in k_L (momentum grid: 0.014):
+
+| case | α | J2/J1 | N0/N | C_K | sharpness at ±Q | offset | local chirality |
+|---|---|---|---|---|---|---|---|
+| a | 0.0 | 1.00 | 0.64 | 0.59 | ~100 | 0.01 | 0.72 |
+| b | 0.1 | 0.87 | 0.64 | 0.59 | ~105 | 0.01 | 0.72 |
+| c | 0.2 | 0.76 | 0.65 | 0.57 | ~95 | 0.02 | 0.69 |
+| d | 0.3 | 0.67 | 0.66 | 0.52 | ~50 | 0.05 | 0.62 |
+| e | 0.4 | 0.59 | 0.66 | 0.47 | ~30 | 0.07 | 0.53 |
+| f | 0.5 | 0.52 | 0.67 | 0.56 | ~35 | 0.11 | 0.48 |
+| g | 0.6 | 0.47 | 0.67 | 0.46 | ~80 | 0.04 | 0.44 |
+| h | 0.7 | 0.42 | 0.67 | 0.48 | ~95 | 0.04 | 0.43 |
+
+![triangular sweep](docs/triangular_sweep.png)
+
+- Spiral peaks at ±Q for weak anisotropy and a Néel peak in the rhombic limit, with the
+  peaks smeared along the line joining ±Q in between, as in the paper. N0/N hardly changes,
+  so it does not show the loss of order.
+- Cases (e) and (f) continued to 600 ms (`--cases ef --ms 600 --frames 30`). (e) keeps two
+  separate peaks near ±Q, which sharpen (sharpness ~70 over 520–600 ms), in agreement with
+  the paper. (f) has no peak at ±Q at any time (~30 throughout), also as in the paper.
+- Open: in the last 100 ms of (f) a peak does settle, about halfway between Q and the Néel
+  point, holding ~21 % of the coherent weight (23 % for the main peak of (e)). The paper sees
+  no dominant peak up to 600 ms. This is one run, with N off by 0.3 % and E by 0.7 % at the
+  end, so it needs independent runs before it means anything.
+- Both chiralities are present in every spiral case, as domains. Which one dominates changes
+  between nearly identical runs, so the net value of a single run means nothing.
+- Peaks are still sharpening at 200 ms in several cases. Drift: N 0.1–0.2 %, E 0.3–0.6 %. No wall contact.
 
 ## Requirements
 
@@ -242,22 +285,30 @@ mkdir results
 python analysis\make_gif.py "results\frame_*.bin" --out results\tof.gif --fps 10
 ```
 
-Triangular lattice — kinetic frustration (Rapp 2013/14). Same binary; add `--lattice
-triangular` (z=6, hoppings `--J1 --J2 --J3`; isotropic default 1:1:1). `ground_state.py`
-and `tof.py` take the same flag:
+Triangular lattice — kinetic frustration (PRA 90, 053607, arXiv:1401.3966). Same binary
+with `--lattice triangular` (z=6, hoppings `--J1 --J2 --J3`). The quench is **not** the
+square-lattice one: U_f/J ≈ −8.2 instead of −2.2, a stronger anti-trap, and 200 ms
+(157/J) of evolution. `triangular_protocol.py` holds the paper's parameters, builds the
+initial state and runs the eight anisotropies (a)–(h):
 
 ```
-python reference\ground_state.py --lattice triangular --L 128 --V0 2.4e-4 --dump init_tri.bin --no-check
-.\build\Release\tdgw.exe --lattice triangular --J1 1 --J2 1 --J3 1 --load init_tri.bin --U -2.2 --V0 -8e-4 --steps 20000 --dt 0.002 --dump final_tri.bin
-python analysis\tof.py --lattice triangular --J1 1 --J2 1 --J3 1 --in final_tri.bin --out results\tof_tri.png
+python reference/triangular_protocol.py                    # parameters and energy check only
+python reference/triangular_protocol.py --run build/tdgw   # all eight, ~10 min on a GTX 1050 Ti
+python analysis/triangular_sweep.py results/triangular     # table + figure
+python analysis/tof.py --lattice triangular --J2 1 --in results/triangular/a_31460.bin --out results/tof_tri.png
 ```
 
-The negative-T condensate forms at the single-particle band **maxima** (the K-points),
-which for the isotropic lattice are the six corners of the hexagonal BZ at |k|≈1.33 k_L
-— the 120° three-sublattice order. `tof.py` locates those maxima from the dispersion
-(`band_max_k`) and reports a K-point coherence `C_K`; because the maxima **move** with
-the anisotropy J1:J2:J3, sweeping J2 down from 1 toward the rhombic limit is the
-frustration study (`eps_max` climbs 3.0 → 4.0). Reference figure: `docs/tof_triangular_reference.png`.
+Watch `wall=` in the log: it counts atoms on the open boundary and must stay ~0. The box
+is a rhombus, so its half-width is only 0.43 L. With the square-lattice quench values the
+cloud reaches the wall of L=128 at t ≈ 8–12/J and of L=192 at t ≈ 16–20/J, before it orders.
+
+The negative-T condensate forms at the single-particle band **maxima** ±Q. For J2 = J1
+these are the K-points, |k| = 4/3 in our unit k_L = π/a (the paper's k_L is 4π/3a, so its
+value is 1): 120° three-sublattice order, with ±Q the two chiralities. Lowering J2 moves
+±Q until they merge at J2/J1 = 1/2; below that the order is the collinear Néel state. The
+band maximum is not monotonic: 3 at J2/J1 = 1, a minimum of 2√2 ≈ 2.83 at 1/√2, 3 again at
+1/2, and 4 at 0. `tof.py` reports `C_K`, the share of coherent weight at ±Q (1 = perfect),
+the two chiralities separately, and the net and local chirality.
 
 Linux/macOS:
 
@@ -292,7 +343,9 @@ kernel and timeline profiling.
 3. Run protocol (a) end-to-end on the GPU (build → `tdgw --load --dump` quench → `tof.py`).
    `tdgw` now logs `N0/N` and `K` (K>0 = inverse population); params `--U -2.2 --V0 -8e-4`.
    Remaining: confirm the four BZ-corner peaks; optionally add the intermediate ramp (−138→−2.19).
-4. Triangular lattice — add `make_triangular()` (z=6, `J1=J3>J2`); kernels unchanged.
+4. ~~Triangular lattice~~ — **done**: `make_triangular()` (z=6, `J1=J3>J2`), kernels unchanged;
+   paper protocol in `reference/triangular_protocol.py`. Open: the paper does not state its Fock
+   cutoff, time step or seed, and our runs have no noise average yet.
 5. 3D cubic 192³ — add `make_cubic()`, low-storage buffers. (Bipartite: no frustration.)
 
 ## Modern C++/CUDA notes (changed since ~2014)

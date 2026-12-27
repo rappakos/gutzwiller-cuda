@@ -1,6 +1,6 @@
 // ===========================================================================
 //  tdgw.cu  --  Time-dependent Gutzwiller dynamics of the Bose-Hubbard model
-//               on a GPU.  Square lattice; single precision.
+//               on a GPU.  Square and triangular lattices; single precision.
 //
 //  Physics: Rapp, PRA 87, 043611 (2013) [square / negative-T], Eq.(5);
 //  same EOM as PRA 90, 053607 (2014). Mirrors ../reference/tdgw_reference.py.
@@ -467,11 +467,10 @@ void ss(std::vector<hc>& f, const Lattice& lat, real U, real V0, real mu0, real 
 }
 } // namespace host
 
-int run_selftest() {
-  printf("SELF-TEST  (host vs device; both integrators; non-stiff)\n");
-  const int L = 8, D = 8, steps = 200;
+static int selftest_lattice(const char* name, const Lattice& lat) {
+  printf("SELF-TEST %s  (host vs device; both integrators; non-stiff)\n", name);
+  const int D = 8, steps = 200;
   const real U = -0.5f, V0 = -2.5e-3f, mu0 = 0.f, dt = 2e-3f;
-  Lattice lat = make_square(L, 1.0f, 1.0f);
   std::vector<cplx> f0 = coherent_bump(lat, D, 0.8f, 3.0f);
   size_t sz = (size_t)lat.N * D;
 
@@ -509,6 +508,14 @@ int run_selftest() {
   rc |= (cross < 1e-3) ? 0 : 1;
   dev.free_all();
   printf("  --> %s\n", rc == 0 ? "PASS" : "FAIL");
+  return rc;
+}
+
+int run_selftest() {
+  int rc = selftest_lattice("square", make_square(8, 1.0f, 1.0f));
+  // Three different hoppings, so a mixed-up direction cannot cancel out.
+  rc |= selftest_lattice("triangular", make_triangular(8, 1.0f, 0.6f, 0.8f));
+  printf("SELF-TEST %s\n", rc == 0 ? "ALL PASS" : "FAILED");
   return rc;
 }
 
@@ -573,9 +580,22 @@ int main(int argc, char** argv) {
   if (loadpath.empty()) f0 = coherent_bump(lat, D, 0.8f, 0.15f * L);
   CUDA_CHECK(cudaMemcpy(dev.f, f0.data(), sizeof(cplx) * lat.N * D, cudaMemcpyHostToDevice));
 
+  // Atoms on the open boundary: once this is not ~0 the box is too small.
+  std::vector<int> edge;
+  for (int j = 0; j < lat.N; ++j) {
+    int x = j % L, y = j / L;
+    if (x == 0 || y == 0 || x == L - 1 || y == L - 1) edge.push_back(j);
+  }
+  std::vector<real> nh(lat.N);
+  auto wall = [&]() {                              // uses dev.nd from the last diagnostics()
+    CUDA_CHECK(cudaMemcpy(nh.data(), dev.nd, sizeof(real) * lat.N, cudaMemcpyDeviceToHost));
+    double s = 0.0; for (int j : edge) s += nh[j];
+    return s;
+  };
+
   Diag d0 = diagnostics(dev, U, V0);
-  printf("step %6d   N=%.2f  N0/N=%.4f  K=%+.3f  R=%.1f  |norm-1|=%.1e\n",
-         0, d0.N, d0.N0 / d0.N, d0.Ebond, d0.R, d0.max_norm_dev);
+  printf("step %6d   N=%.2f  N0/N=%.4f  K=%+.3f  R=%.1f  |norm-1|=%.1e  E=%.3f  wall=%.1e\n",
+         0, d0.N, d0.N0 / d0.N, d0.Ebond, d0.R, d0.max_norm_dev, d0.E, wall());
   auto dump_frame = [&](int step_) {
     std::vector<cplx> fo((size_t)lat.N * D);
     CUDA_CHECK(cudaMemcpy(fo.data(), dev.f, sizeof(cplx) * lat.N * D, cudaMemcpyDeviceToHost));
@@ -587,8 +607,8 @@ int main(int argc, char** argv) {
     step(dev, integ, U, V0, mu0, dt);
     if (s % diag_every == 0) {
       Diag d = diagnostics(dev, U, V0);
-      printf("step %6d   N=%.2f  N0/N=%.4f  K=%+.3f  R=%.1f  |norm-1|=%.1e  dN=%.1e\n",
-             s, d.N, d.N0 / d.N, d.Ebond, d.R, d.max_norm_dev, std::abs(d.N - d0.N));
+      printf("step %6d   N=%.2f  N0/N=%.4f  K=%+.3f  R=%.1f  |norm-1|=%.1e  dN=%.1e  E=%.3f  wall=%.1e\n",
+             s, d.N, d.N0 / d.N, d.Ebond, d.R, d.max_norm_dev, std::abs(d.N - d0.N), d.E, wall());
     }
     if (dumpEvery > 0 && s % dumpEvery == 0) dump_frame(s);
   }

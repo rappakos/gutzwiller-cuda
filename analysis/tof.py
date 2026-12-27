@@ -118,20 +118,34 @@ _B1 = 2 * np.pi * np.array([1.0, 1.0 / np.sqrt(3.0)])
 _B2 = 2 * np.pi * np.array([0.0, 2.0 / np.sqrt(3.0)])
 
 
-def band_max_k(J1, J2, J3, ngrid=361, span=1.7, tol=3e-3, min_sep=0.7):
-    """Distinct momenta of the band maxima eps_k = -2 sum_j J_j cos(k.a_j)
-    within (a little beyond) the first Brillouin zone -- the frustrated
-    K-points -- returned in units of k_L = pi."""
-    g = np.linspace(-span, span, ngrid) * np.pi; KX, KY = np.meshgrid(g, g)
-    E = -2 * (J1 * np.cos(KX * _A1[0] + KY * _A1[1])
-              + J2 * np.cos(KX * _A2[0] + KY * _A2[1])
-              + J3 * np.cos(KX * _A3[0] + KY * _A3[1]))
-    Emax = E.max(); m = E > Emax - tol * abs(Emax)
-    cand = np.column_stack([KX[m], KY[m]]) / np.pi
+def _band(k, J):
+    """eps_k = -2 sum_j J_j cos(k.a_j) and its gradient; k in 1/a (not k_L)."""
+    c = np.array([_A1, _A2, _A3]) @ k
+    return -2 * float(np.dot(J, np.cos(c))), 2 * (np.array(J) * np.sin(c)) @ np.array([_A1, _A2, _A3])
+
+
+def band_max_k(J1, J2, J3, span=1.75, min_sep=1e-2):
+    """Momenta of the band maxima eps_k = -2 sum_j J_j cos(k.a_j) with
+    |kx|,|ky| <= span, in units of k_L = pi/a, plus the maximum itself.
+    Maxima are polished from a coarse grid, so they stay exact where the band is
+    flat (J1=J3, J2/J1 near 1/2, where the pair +-Q merges)."""
+    from scipy.optimize import minimize
+    J = (J1, J2, J3); g = np.linspace(-span, span, 71) * np.pi
+    KX, KY = np.meshgrid(g, g)
+    E = -2 * sum(Jd * np.cos(KX * a[0] + KY * a[1]) for Jd, a in zip(J, (_A1, _A2, _A3)))
+    pad = np.pad(E, 1, constant_values=-np.inf)          # seeds: local maxima of the grid
+    top = np.all([E >= pad[1 + dy:72 + dy, 1 + dx:72 + dx]
+                  for dx in (-1, 0, 1) for dy in (-1, 0, 1)], axis=0)
+    def neg(k): e, d = _band(k, J); return -e, -d
+    res = [minimize(neg, k, jac=True, method="BFGS", options=dict(gtol=1e-9))
+           for k in np.column_stack([KX[top], KY[top]])]
+    Emax = max(-r.fun for r in res)
     peaks = []
-    for p in cand:
-        if all(np.hypot(*(p - q)) > min_sep for q in peaks):
-            peaks.append(p)
+    for r in res:
+        q = r.x / np.pi
+        if -r.fun > Emax - 1e-7 * abs(Emax) and np.all(np.abs(q) <= span + 1e-6) \
+                and all(np.hypot(*(q - p)) > min_sep for p in peaks):
+            peaks.append(q)
     return np.array(peaks), Emax
 
 
@@ -171,21 +185,62 @@ def tof_intensity_tri(psi, Ntot, N0, lattice_depth=6.0, reps=3, pad=2,
     return gx, gx, I
 
 
-def kpoint_coherence(psi, J1, J2, J3, reps=3, win=0.35):
-    """Fraction of coherent weight |b(k)|^2 lying within `win` (k_L) of a band-max
-    K-point. Large => sharp condensate at the frustrated K-point (isotropic/rhombic);
-    small => weight smeared / off the K-points (frustrated, no coherence). At L=24
-    an incoherent Mott gives ~0.01, the negative-T condensate ~0.2 (peaks sharpen
-    with L, so the contrast grows on the GPU-scale lattices)."""
+def k_distance(L, q):
+    """Distance (k_L) of every fft2 momentum of an L x L field from q, modulo the
+    reciprocal lattice."""
+    f = np.fft.fftfreq(L); FX, FY = np.meshgrid(f, f)
+    fq = np.array([q @ _A1, q @ _A2]) / 2.0          # k_L units -> fractions of B1, B2
+    dx = (FX - fq[0] + 0.5) % 1.0 - 0.5; dy = (FY - fq[1] + 0.5) % 1.0 - 0.5
+    dmin = np.full(FX.shape, np.inf)
+    for n1 in (-1, 0, 1):
+        for n2 in (-1, 0, 1):
+            v = (dx + n1)[..., None] * _B1 + (dy + n2)[..., None] * _B2
+            dmin = np.minimum(dmin, np.hypot(v[..., 0], v[..., 1]) / np.pi)
+    return dmin
+
+
+def strongest_peak(psi, J1, J2, J3, win=0.05):
+    """(share, offset): coherent weight within `win` (k_L) of the strongest point of
+    |b(k)|^2, wherever it is, and that point's distance from the nearest band maximum.
+    Catches order that has moved away from the single-particle +-Q."""
+    L = psi.shape[0]
+    w = np.abs(np.fft.fft2(psi)) ** 2; w = w / w.sum()
+    iy, ix = np.unravel_index(w.argmax(), w.shape); f = np.fft.fftfreq(L)
+    k = (f[ix] * _B1 + f[iy] * _B2) / np.pi
     peaks, _ = band_max_k(J1, J2, J3)
-    reps = reps + 1 if reps % 2 == 0 else reps
-    kx, ky, b = _tri_scatter(psi, reps)
-    w = np.abs(b) ** 2
-    near = np.zeros(kx.shape, bool)
-    for p in peaks:
-        near |= (kx - p[0]) ** 2 + (ky - p[1]) ** 2 <= win * win
-    tot = w.sum()
-    return float(w[near].sum() / tot) if tot > 0 else 0.0
+    offset = min(k_distance(L, q)[iy, ix] for q in peaks)
+    return float(w[k_distance(L, k) <= win].sum()), float(offset)
+
+
+def kpoint_weights(psi, J1, J2, J3, win=0.2):
+    """Share of the coherent weight |b(k)|^2 within `win` (k_L) of the band maxima,
+    counted once per Brillouin zone: (total, near +Q, near -Q, flat).
+
+    A perfect condensate at the maxima gives total = 1; `flat` is what a
+    structureless b(k) would give. +Q and -Q are the two chiralities of the spiral
+    order. Where the pair has moved closer than 2*win (J2/J1 near 1/2) the two
+    windows overlap, so read `total`, never the sum."""
+    L = psi.shape[0]
+    w = np.abs(np.fft.fft2(psi)) ** 2; w = w / w.sum()
+    peaks, _ = band_max_k(J1, J2, J3)
+    q = peaks[np.lexsort((peaks[:, 1], peaks[:, 0].round(6)))[-1]]   # fixed choice of +Q
+    P, M = k_distance(L, q) <= win, k_distance(L, -q) <= win
+    return float(w[P | M].sum()), float(w[P].sum()), float(w[M].sum()), float((P | M).mean())
+
+
+def kpoint_coherence(psi, J1, J2, J3, win=0.2):
+    """C_K: total from kpoint_weights (1 = perfect order at the band maxima)."""
+    return kpoint_weights(psi, J1, J2, J3, win)[0]
+
+
+def chirality(psi):
+    """(net, local) chirality of the triangles j, j+a1, j+a1+a2, weighted by |b|^2.
+    +-1 is perfect 120-degree order. `local` averages the magnitude, so
+    local >> |net| means domains of opposite chirality."""
+    A, B, C = psi[:-1, :-1], psi[:-1, 1:], psi[1:, 1:]
+    t = np.imag(np.conj(A) * B + np.conj(B) * C + np.conj(C) * A) / (np.sqrt(3) / 2)
+    d = (np.abs(A * B) + np.abs(B * C) + np.abs(C * A)).sum()
+    return (float(t.sum() / d), float(np.abs(t).sum() / d)) if d > 0 else (0.0, 0.0)
 
 
 # --------------------------------------------------------------------------
@@ -255,10 +310,12 @@ if __name__ == "__main__":
     if args.lattice == "triangular":
         kx, ky, I = tof_intensity_tri(psi, Ntot, N0, args.lattice_depth, args.reps, args.pad)
         peaks, _ = band_max_k(args.J1, args.J2, args.J3)
-        C = kpoint_coherence(psi, args.J1, args.J2, args.J3)
+        C, wp, wm, flat = kpoint_weights(psi, args.J1, args.J2, args.J3)
+        chi, chi_loc = chirality(psi)
         print(f"L={psi.shape[0]}  N_tot={Ntot:.1f}  N0={N0:.1f}  "
               f"condensate fraction={N0/Ntot:.2f}  K-point coherence={C:.3f}  "
-              f"({len(peaks)} band-max K-points)")
+              f"(+Q {wp:.3f}, -Q {wm:.3f}, flat {flat:.3f}; {len(peaks)} band maxima)  "
+              f"chirality net={chi:+.3f} local={chi_loc:.3f}")
         title += f"   [tri J={args.J1:g}:{args.J2:g}:{args.J3:g}]  C_K={C:.2f}"
         plot_tof_tri(kx, ky, I, args.out, peaks, title)
     else:
