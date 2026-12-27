@@ -10,18 +10,31 @@ averaged over the same frames. Columns:
     peak, off  weight at the strongest point wherever it is, and its distance from +-Q
     chi_net/loc  chirality; local >> |net| means opposite domains
     |C(l)|     phase coherence at distance l along a2, normalized by the local |b|
+A second table gives the last frame in the paper's own quantities (PRA 90, 053607, Figs. 5
+and 7): N0, C (all six neighbours), pair density D and Re C(l) along a2, all per atom.
 """
 import argparse, glob, os, sys
 import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "..", "reference")]
 import tof
+from fieldio import read_field
 from triangular_protocol import CASES, final_params
 
 
 def coherence(psi, l):
     a, b = psi[:-l], psi[l:]
     return abs((a.conj() * b).sum()) / (np.abs(a) * np.abs(b)).sum()
+
+
+def paper_quantities(path, lmax=8):
+    """N0/N, C/N, D/N and Re C(l)/N for l = 1..lmax, as defined in the paper."""
+    psi, N, N0 = tof.load_field(path); L = len(psi)
+    f, _, D = read_field(path); m = np.arange(D)
+    pairs = (np.abs(f) ** 2 * m * (m - 1) / 2).sum()
+    bond = lambda dx, dy: (psi[:L - dy, :L - dx].conj() * psi[dy:, dx:]).sum().real   # open edges
+    C = 2 * (bond(1, 0) + bond(0, 1) + bond(1, 1))
+    return [N0 / N, C / N, pairs / N] + [bond(0, l) / N for l in range(1, lmax + 1)]
 
 
 def main():
@@ -61,6 +74,10 @@ def main():
             ax.plot(*q, "o", mfc="none", mec="cyan", ms=13, mew=1)
         ax.set(xlim=(-1.8, 1.8), ylim=(-1.8, 1.8), aspect="equal",
                title=rf"({case}) $\alpha$={alpha:.1f}, $J_2/J_1$={J2:.2f}")
+    print("\nlast frame:  N0/N   C/N    D/N    Re C(l)/N, l = 1..8")
+    for case in cases:
+        q = paper_quantities(sorted(glob.glob(f"{args.dir}/{case}_*.bin"))[-1])
+        print(f"({case})          {q[0]:.3f}  {q[1]:+.2f}  {q[2]:.3f}  " + " ".join(f"{v:+.2f}" for v in q[3:]))
     for ax in axes.flat[len(cases):]: ax.set_visible(False)
     fig.supxlabel(r"$k_x\ (\pi/a)$"); fig.supylabel(r"$k_y\ (\pi/a)$")
     fig.colorbar(im, ax=axes, label=r"$|b(k)|^2$ / mean", shrink=0.6)

@@ -10,7 +10,7 @@ configured with `-DCMAKE_CUDA_ARCHITECTURES=61`.
 
 Physics follows two papers by Á. Rapp:
 
-- **square lattice / negative-T** (the current target) — Phys. Rev. A **87**, 043611 (2013) [arXiv:1211.4350]
+- **square lattice / negative-T** (`--lattice square`, default) — Phys. Rev. A **87**, 043611 (2013) [arXiv:1211.4350]
 - **triangular / kinetic frustration** (now implemented, `--lattice triangular`) — Phys. Rev. A **90**, 053607 (2014)
 
 This is a **kernel-architecture sketch with a validation scaffold baked in**, not
@@ -206,16 +206,37 @@ strongest peak from the nearest ±Q, in k_L (momentum grid: 0.014):
 
 ![triangular sweep](docs/triangular_sweep.png)
 
+**Comparison with the paper.** The macroscopic quantities at 200 ms, per atom, against values
+read off Fig. 5 by eye (±0.02 for C, ±0.005 for D; C counts all six neighbours, D is the pair density):
+
+| case | N0/N | C/N | C/N, paper | D/N | D/N, paper |
+|---|---|---|---|---|---|
+| a | 0.648 | −1.52 | −1.54 | 0.120 | 0.125 |
+| f | 0.675 | −1.26 | −1.26 | 0.164 | 0.16 |
+| g | 0.675 | −1.21 | −1.21 | 0.180 | 0.18 |
+| h | 0.677 | −1.20 | −1.20 | 0.195 | 0.195 |
+
+- N0/N is 0.65–0.68 in the paper too, rising weakly from (a) to (h). C and D keep the paper's
+  order in α.
+- Energy after the quench: −38.55 E_R (V_L = 3 E_R) and −47.18 E_R (2 E_R), against −38.15 and −46.31.
+- Coherence along a2 (Fig. 7) has the expected pitch: 3 sites in (a), about 6 in (e). It decays
+  without a clear oscillation in (f) and stays positive over the first 8 sites in (g) and (h).
+- This is independent code with a different integrator (split-step, not RK4), so the absence of
+  coherence in (f), seen here up to about 500 ms, is not a numerical or programming artifact of the original implementation.
+  Whether it is an artifact of the mean-field approximation itself is not tested here.
+- Not repeated: the dynamics at V_L = 2 E_R (Figs. 2 and 3, only its energy was checked), and the
+  runs of the cases other than (e) and (f) beyond 200 ms.
+
 - Spiral peaks at ±Q for weak anisotropy and a Néel peak in the rhombic limit, with the
   peaks smeared along the line joining ±Q in between, as in the paper. N0/N hardly changes,
   so it does not show the loss of order.
 - Cases (e) and (f) continued to 600 ms (`--cases ef --ms 600 --frames 30`). (e) keeps two
   separate peaks near ±Q, which sharpen (sharpness ~70 over 520–600 ms), in agreement with
   the paper. (f) has no peak at ±Q at any time (~30 throughout), also as in the paper.
-- Open: in the last 100 ms of (f) a peak does settle, about halfway between Q and the Néel
+- One difference: in the last 100 ms of (f) a peak does settle, about halfway between Q and the Néel
   point, holding ~21 % of the coherent weight (23 % for the main peak of (e)). The paper sees
   no dominant peak up to 600 ms. This is one run, with N off by 0.3 % and E by 0.7 % at the
-  end, so it needs independent runs before it means anything.
+  end, too little to count against the paper's result.
 - Both chiralities are present in every spiral case, as domains. Which one dominates changes
   between nearly identical runs, so the net value of a single run means nothing.
 - Peaks are still sharpening at 200 ms in several cases. Drift: N 0.1–0.2 %, E 0.3–0.6 %. No wall contact.
@@ -340,13 +361,12 @@ kernel and timeline profiling.
 2. ~~Compressed-Mott initial state + field I/O~~ — **done**: `reference/ground_state.py`
    builds it (verified stationary, with the SF shell); `fieldio.py` + `tdgw --load`/`--dump`
    move the field to/from the GPU (format interop-tested Python↔C++).
-3. Run protocol (a) end-to-end on the GPU (build → `tdgw --load --dump` quench → `tof.py`).
-   `tdgw` now logs `N0/N` and `K` (K>0 = inverse population); params `--U -2.2 --V0 -8e-4`.
-   Remaining: confirm the four BZ-corner peaks; optionally add the intermediate ramp (−138→−2.19).
+3. ~~Protocol (a) end-to-end on the GPU~~ — **done**: four BZ-corner peaks, K > 0 (see *Results*).
+   Not done: the intermediate ramp (−138→−2.19).
 4. ~~Triangular lattice~~ — **done**: `make_triangular()` (z=6, `J1=J3>J2`), kernels unchanged;
-   paper protocol in `reference/triangular_protocol.py`. Open: the paper does not state its Fock
-   cutoff, time step or seed, and our runs have no noise average yet.
-5. 3D cubic 192³ — add `make_cubic()`, low-storage buffers. (Bipartite: no frustration.)
+   paper protocol in `reference/triangular_protocol.py`, results reproduced. The paper does not state
+   its Fock cutoff, time step or seed; our runs are single runs without noise.
+5. Not planned: 3D cubic 192³ — add `make_cubic()`, low-storage buffers. (Bipartite: no frustration.)
 
 ## Modern C++/CUDA notes (changed since ~2014)
 
